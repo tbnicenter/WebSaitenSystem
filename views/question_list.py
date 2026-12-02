@@ -1,3 +1,4 @@
+import html
 import time
 from datetime import date, datetime, timedelta, timezone
 import pandas as pd
@@ -404,10 +405,11 @@ def show_question_list(supabase, settings, current_user_id, current_role_id):
                     st.markdown(settings.LABELS["grading_input"])
                     with st.container(border=True):
                         st.markdown(settings.LABELS["answer_label"])
-                        clean_answer = str(text_answer).replace("\n", "  \n")
+                        clean_answer = html.escape(str(text_answer))
                         st.markdown(
-                            f"<span style='font-family: {settings.STUDENT_ANSWER_FONT_FAMILY}; "
-                            f"font-size: {settings.STUDENT_ANSWER_FONT_SIZE};'>{clean_answer}</span>",
+                            f"<div style='font-family: {settings.STUDENT_ANSWER_FONT_FAMILY}; "
+                            f"font-size: {settings.STUDENT_ANSWER_FONT_SIZE}; white-space: pre-wrap;'>"
+                            f"{clean_answer}</div>",
                             unsafe_allow_html=True,
                         )
 
