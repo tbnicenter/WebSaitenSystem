@@ -33,6 +33,35 @@ def fetch_cached_question_master(_supabase):
     except Exception:
         return []
 
+
+def fetch_ungraded_question_ids(supabase, target_row, limit):
+    question_ids = []
+    page_start = 0
+    while page_start < limit:
+        page_end = min(page_start + 999, limit - 1)
+        query = (
+            supabase.table("tbl_scoring_question_management")
+            .select("saiten_question_id")
+            .eq("response_id", target_row["問題ID"])
+            .eq("checker_webid", target_row["採点者ID"])
+            .or_("judge_mark_result.is.null, judge_mark_result.eq.")
+            .order("saiten_question_id", desc=False)
+            .range(page_start, page_end)
+        )
+        comp_date = target_row.get("採点完了日")
+        if pd.isna(comp_date) or str(comp_date).strip() == "" or str(comp_date).lower() in ["none", "null"]:
+            query = query.is_("grading_comp_date", "null")
+        else:
+            query = query.eq("grading_comp_date", str(comp_date).strip())
+
+        page_data = getattr(query.execute(), "data", []) or []
+        question_ids.extend(record["saiten_question_id"] for record in page_data)
+        if len(page_data) < page_end - page_start + 1:
+            break
+        page_start += len(page_data)
+    return question_ids
+
+
 def show_progress_management(supabase, settings, display_confirm_panel):
     """📊 タブ2: 採点管理（グループリーダー用 / 特権管理者対応完全版）"""
     st.header(settings.LABELS["tab2_group_header"])
@@ -215,10 +244,11 @@ def show_progress_management(supabase, settings, display_confirm_panel):
                 
                 bulk_update_clicked = False
                 bulk_checker_webid = None
+                bulk_problem_count = ""
                 if st.session_state["show_bulk_area"]:
                     with st.container(border=True):
                         st.markdown(f"<span style='font-weight:bold; font-size:14px;'>{settings.LABELS['bulk_instruction']}</span>", unsafe_allow_html=True)
-                        inner_col1, inner_col2 = st.columns(2)
+                        inner_col1, inner_col2, inner_col3 = st.columns([2, 1, 1])
                         with inner_col1:
                             bulk_select_idx = st.selectbox(
                                 "", options=range(len(member_ids)),
@@ -227,6 +257,12 @@ def show_progress_management(supabase, settings, display_confirm_panel):
                             )
                             bulk_checker_webid = member_ids[bulk_select_idx]
                         with inner_col2:
+                            bulk_problem_count = st.text_input(
+                                settings.LABELS["bulk_problem_count"],
+                                value="1",
+                                key="bulk_problem_count_input",
+                            )
+                        with inner_col3:
                             bulk_update_clicked = st.button(settings.LABELS["bulk_update"], key="bulk_update_btn", use_container_width=True)
                 # ─── 🌟 一括更新用のプレースホルダーをループ手前に配置して固定 ───
                 bulk_msg_container = st.empty()
@@ -310,7 +346,19 @@ def show_progress_management(supabase, settings, display_confirm_panel):
                     current_member_idx = member_ids.index(row['採点者ID']) if row['採点者ID'] in member_ids else 0
                     
                     # 🔓 --- 誤操作防止の安全ロックチェックボックス（10番目のカラムを指定） ---
-                    is_editable = cols[10].checkbox(settings.LABELS["edit_grader"], key=f"lock_guard_{row_index}")
+                    edit_controls = cols[10].columns([1.5, 1, 0.8])
+                    is_editable = edit_controls[0].checkbox(
+                        settings.LABELS["edit_grader"],
+                        key=f"lock_guard_{row_index}",
+                    )
+                    row_problem_count = edit_controls[1].text_input(
+                        settings.LABELS["row_change_count"],
+                        value="1",
+                        key=f"row_change_count_{row_index}",
+                        label_visibility="collapsed",
+                        placeholder=settings.LABELS["row_change_count"],
+                    )
+                    edit_controls[2].markdown(f"変更上限数：{ungraded_count}件")
                     
                     select_idx = cols[10].selectbox(
                         "", options=range(len(member_ids)), index=current_member_idx,
@@ -324,21 +372,54 @@ def show_progress_management(supabase, settings, display_confirm_panel):
                         if new_checker_webid == "":
                             st.warning(settings.LABELS["select_grader"])
                         else:
-                            st.session_state[f"pending_update_{row_index}"] = {
-                                "response_id": row['問題ID'], 
-                                "old_webid": row['採点者ID'], 
-                                "new_webid": new_checker_webid, 
-                                "comp_date": row['採点完了日']
-                            }
+                            try:
+                                requested_count = int(row_problem_count.strip())
+                                if requested_count < 1:
+                                    raise ValueError
+                            except (AttributeError, ValueError):
+                                st.warning(settings.LABELS["bulk_problem_count_invalid"])
+                            else:
+                                selected_question_ids = fetch_ungraded_question_ids(
+                                    supabase,
+                                    row,
+                                    requested_count,
+                                )
+                                if not selected_question_ids:
+                                    st.warning(settings.LABELS["no_scoring_data"])
+                                else:
+                                    st.session_state[f"pending_update_{row_index}"] = {
+                                        "response_id": row['問題ID'],
+                                        "old_webid": row['採点者ID'],
+                                        "new_webid": new_checker_webid,
+                                        "comp_date": row['採点完了日'],
+                                        "requested_count": requested_count,
+                                        "saiten_question_ids": selected_question_ids,
+                                    }
 
                     # ─── 🔄 個別更新のコミット実行 ───
                     # 💡 修正箇所：単体の列オブジェクトである cols[10]（11列目）に対して .empty() を呼び出してプレースホルダーを固定
                     confirm_placeholder = cols[10].empty()
                     pending_key = f"pending_update_{row_index}"
                     pending_update = st.session_state.get(pending_key)
-                    
+
+                    if pending_update and (
+                        "saiten_question_ids" not in pending_update
+                        or "requested_count" not in pending_update
+                    ):
+                        del st.session_state[pending_key]
+                        st.warning(settings.LABELS["stale_grader_update"])
+                        pending_update = None
+
                     if pending_update:
-                        confirm_message = f"以下の内容で更新を実行します。\n行番号: {row_index + 1}\n問題ID: {pending_update['response_id']}\n変更前WEBID: {pending_update['old_webid']}\n変更後WEBID: {pending_update['new_webid']}\n⚠️ ※未採点レコード（白紙・空文字含む）のみが変更対象となります。"
+                        confirm_message = (
+                            f"以下の内容で更新を実行します。\n行番号: {row_index + 1}\n"
+                            f"問題ID: {pending_update['response_id']}\n"
+                            f"変更対象数: {len(pending_update['saiten_question_ids'])} 件 "
+                            f"(指定数: {pending_update['requested_count']} 件)\n"
+                            f"変更前WEBID: {pending_update['old_webid']}\n"
+                            f"変更後WEBID: {pending_update['new_webid']}\n"
+                            "⚠️ ※未採点レコードを saiten_question_id の昇順で変更します。"
+                        )
                         confirmed = display_confirm_panel(confirm_message, pending_key, container=confirm_placeholder)
                         
                         if confirmed is True:
@@ -347,6 +428,7 @@ def show_progress_management(supabase, settings, display_confirm_panel):
                                     .update({"checker_webid": pending_update['new_webid']}) \
                                     .eq("response_id", pending_update['response_id']) \
                                     .eq("checker_webid", pending_update['old_webid']) \
+                                    .in_("saiten_question_id", pending_update['saiten_question_ids']) \
                                     .or_("judge_mark_result.is.null, judge_mark_result.eq.")
                                 
                                 if pd.isna(pending_update['comp_date']) or str(pending_update['comp_date']).strip() == "" or str(pending_update['comp_date']).lower() in ["none", "null"]:
@@ -380,10 +462,41 @@ def show_progress_management(supabase, settings, display_confirm_panel):
                     if not selected_indices:
                         st.warning(settings.LABELS["bulk_select_required"])
                     else:
-                        st.session_state["pending_bulk_update"] = {
-                            "selected_indices": selected_indices,
-                            "new_webid": str(bulk_checker_webid).strip(),
-                        }
+                        try:
+                            requested_count = int(bulk_problem_count.strip())
+                            if requested_count < 1:
+                                raise ValueError
+                        except (AttributeError, ValueError):
+                            st.warning(settings.LABELS["bulk_problem_count_invalid"])
+                        else:
+                            candidate_records = []
+                            with st.spinner(settings.LABELS["loading_bulk_update"]):
+                                for idx in selected_indices:
+                                    target_row = row_records[idx]
+                                    candidate_records.extend(
+                                        {
+                                            "saiten_question_id": question_id,
+                                            "row_index": idx,
+                                        }
+                                        for question_id in fetch_ungraded_question_ids(
+                                            supabase,
+                                            target_row,
+                                            requested_count,
+                                        )
+                                    )
+
+                            candidate_records.sort(key=lambda record: int(record["saiten_question_id"]))
+                            if len(candidate_records) > requested_count:
+                                candidate_records = candidate_records[:requested_count]
+                            if not candidate_records:
+                                st.toast(settings.LABELS["bulk_update_no_target"], icon="ℹ️")
+                            else:
+                                st.session_state["pending_bulk_update"] = {
+                                    "selected_indices": selected_indices,
+                                    "selected_records": candidate_records,
+                                    "requested_count": requested_count,
+                                    "new_webid": str(bulk_checker_webid).strip(),
+                                }
 
                 # ─── 🔄 一括更新の実行ロジック ───
                 pending_bulk = st.session_state.get("pending_bulk_update")
@@ -393,11 +506,15 @@ def show_progress_management(supabase, settings, display_confirm_panel):
                         del st.session_state["pending_bulk_update"]
                     else:
                         selected_idx_list = pending_bulk["selected_indices"]
+                        selected_records = pending_bulk["selected_records"]
                         new_webid = pending_bulk["new_webid"]
                         
                         row_numbers = [str(i + 1) for i in selected_idx_list]
                         confirm_message = settings.LABELS["bulk_confirm"].format(
-                            count=len(selected_idx_list), rows=", ".join(row_numbers), grader=new_webid
+                            count=len(selected_records),
+                            requested_count=pending_bulk["requested_count"],
+                            rows=", ".join(row_numbers),
+                            grader=new_webid,
                         )
                         
                         bulk_confirmed = display_confirm_panel(confirm_message, "pending_bulk_update", container=bulk_msg_container)
@@ -407,13 +524,20 @@ def show_progress_management(supabase, settings, display_confirm_panel):
                                 total_success_groups = 0
                                 total_updated_records = 0
                                 with st.spinner(settings.LABELS["loading_bulk_update"]):
-                                    for idx in selected_idx_list:
+                                    selected_ids_by_row = {}
+                                    for record in selected_records:
+                                        selected_ids_by_row.setdefault(record["row_index"], []).append(
+                                            record["saiten_question_id"]
+                                        )
+
+                                    for idx, selected_ids in selected_ids_by_row.items():
                                         target_row = row_records[idx]
                                         
                                         q = supabase.table("tbl_scoring_question_management") \
                                             .update({"checker_webid": new_webid}) \
                                             .eq("response_id", target_row['問題ID']) \
                                             .eq("checker_webid", target_row['採点者ID']) \
+                                            .in_("saiten_question_id", selected_ids) \
                                             .or_("judge_mark_result.is.null, judge_mark_result.eq.")
                                         
                                         comp_date_raw = target_row.get('採点完了日')
